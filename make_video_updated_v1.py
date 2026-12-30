@@ -1,15 +1,19 @@
 r"""Generate an animated, cinematic travel-timeline video from Google Timeline JSON.
 
-The script renders privacy-filtered points on an OpenStreetMap or satellite
-basemap, optionally starts with a 3D globe animation that cross-fades into the
-map, adds velocity-aware auto-zoom, a comet trail, animated city pop-ins,
-transparent glassmorphic HUD pills, subtle dark-mode film grain, optional
+The script renders privacy-filtered points on an OpenStreetMap or Esri World
+Imagery satellite basemap (with optional transparent state/country border
+overlays), filters out local errands by keeping only trips exceeding
+``--min-trip-km`` from home, optionally starts with a 3D globe animation that
+cross-fades into the map, adds velocity-aware auto-zoom, a comet trail,
+permanent boosted destination/state glows, animated city pop-ins, transparent
+glassmorphic HUD pills, subtle dark-mode film grain, a final summary card of
+destinations & dates over the map (minimum 3s when enabled), optional
 background music, and writes both MP4 and ZIP archives.
 
 Run configuration examples:
-    python C:\temp\make_video_updated.py --year 2026 --theme light --style satellite
-    python C:\temp\make_video_updated.py --year 2025 --theme dark --style satellite --audio trip.mp3
-    python C:\temp\make_video_updated.py --year 2026 --theme light --style osm --no-globe --travel-sec 20 --zoom-out-sec 3
+    python C:\temp\make_video_updated.py --year 2026 --theme dark --style satellite --min-trip-km 80
+    python C:\temp\make_video_updated.py --year 2025 --theme dark --style satellite --no-borders --audio trip.mp3
+    python C:\temp\make_video_updated.py --year 2026 --theme light --style osm --no-globe --travel-sec 25 --summary-sec 4
 
 Run ``python C:\temp\make_video_updated.py --help`` to see all options.
 """
@@ -34,8 +38,13 @@ from PIL import Image, ImageDraw, ImageFont
 INPUT_JSON = "Timelinebackup.json"
 YEAR_FILTER = "2026"
 
-MAP_STYLE = "satellite"       # "satellite" or "osm" (OpenStreetMap)
-MAP_THEME = "light"           # "dark" or "light"
+MAP_STYLE = "satellite"       # "satellite" (Esri World Imagery) or "osm" (OpenStreetMap)
+MAP_THEME = "dark"            # "dark" or "light"
+ENABLE_BORDERS = True         # True = overlay transparent Esri state/country borders in satellite mode
+
+MIN_TRIP_KM = 80.0            # Only keep trips exceeding this distance from home (0 = keep all)
+HOME_LEAVE_KM = 15.0          # Distance from inferred home that starts/ends a trip
+HOME_COORDS = None            # Optional (lat, lon) strictly for filtering; None = auto-infer
 
 ENABLE_GLOBE_INTRO = True     # True = 3.5s spinning 3D globe intro before zoom-in
 GLOBE_INTRO_SEC = 3.5         # Length of globe intro in seconds
@@ -51,7 +60,8 @@ OUTPUT_ZIP = f"travel_timeline_{YEAR_FILTER}_{MAP_STYLE}_{MAP_THEME}.zip"
 WIDTH, HEIGHT = 1080, 1920
 FPS = 30
 TRAVEL_SEC = 50               # Main route animation duration (seconds)
-ZOOM_OUT_SEC = 7              # Final zoom-out + hold duration (seconds)
+ZOOM_OUT_SEC = 7              # Final zoom-out duration (seconds)
+SUMMARY_SEC = 5               # Final summary card overlay duration (min 3.0s if > 0, 0 = disable)
 
 # Map detail & caching
 TILE_ZOOM = 8                 # 7 = wide regional, 8 = balanced detail, 9 = very detailed roads
@@ -69,6 +79,9 @@ DOT_PULSE_SPEED = 0.22        # Lower = slower pulse, higher = faster pulse
 COMET_TRAIL_SEGMENTS = 35     # Number of recent segments boosted with a hot white-gold trail
 ENABLE_FILM_GRAIN = True      # Subtle film grain in dark mode to reduce ocean banding
 FILM_GRAIN_STRENGTH = 4.0     # Pixel noise sigma (2.5 - 5.0 is subtle)
+ENABLE_STATE_GLOW = True      # Permanent ambient glow behind visited regions/states
+STATE_GLOW_RADIUS_PX = 165    # Screen radius of each visited region's ambient glow
+STATE_GLOW_STRENGTH = 1.0     # 0.7 (subtle) to 1.8 (very bright)
 
 ROUTE_COLORS = [
     (255, 209, 102),  # Warm gold
@@ -83,7 +96,8 @@ ROUTE_COLORS = [
 GLOBE_FRAMES = round(FPS * GLOBE_INTRO_SEC) if ENABLE_GLOBE_INTRO else 0
 TRAVEL_FRAMES = round(FPS * TRAVEL_SEC)
 ZOOM_OUT_FRAMES = round(FPS * ZOOM_OUT_SEC)
-TOTAL_FRAMES = GLOBE_FRAMES + TRAVEL_FRAMES + ZOOM_OUT_FRAMES
+SUMMARY_FRAMES = round(FPS * SUMMARY_SEC)
+TOTAL_FRAMES = GLOBE_FRAMES + TRAVEL_FRAMES + ZOOM_OUT_FRAMES + SUMMARY_FRAMES
 
 def log(msg):
     """Print a progress message immediately, including during FFmpeg piping."""
@@ -140,10 +154,56 @@ def load_font(size, bold=False, serif=False):
     return ImageFont.load_default()
 
 # =====================================================================
-#                  LOAD & PRIVACY-FILTER TIMELINE
+#           LOAD, PRIVACY-FILTER & TRIP-DISTANCE FILTER
 # =====================================================================
+def infer_home(points):
+    """Infer home cluster from the most frequent rounded coordinate bucket."""
+    if HOME_COORDS is not None:
+        return HOME_COORDS
+    buckets = {}
+    for _, lat, lng in points:
+        key = (round(lat, 1), round(lng, 1))
+        buckets[key] = buckets.get(key, 0) + 1
+    return max(buckets, key=buckets.get)
+
+def filter_trips_by_distance(points, min_trip_km):
+    """Keep only excursions from home whose furthest point exceeds min_trip_km."""
+    if min_trip_km <= 0 or len(points) < 2:
+        return points
+
+    home_lat, home_lng = infer_home(points)
+    kept_trips = []
+    current = []
+    max_d = 0.0
+
+    for pt in points:
+        _, lat, lng = pt
+        d = haversine_km(home_lat, home_lng, lat, lng)
+        if d > HOME_LEAVE_KM:
+            current.append(pt)
+            if d > max_d:
+                max_d = d
+        else:
+            if current and max_d >= min_trip_km:
+                kept_trips.append(current)
+            current = []
+            max_d = 0.0
+
+    if current and max_d >= min_trip_km:
+        kept_trips.append(current)
+
+    if not kept_trips:
+        raise RuntimeError(
+            f"No trips found exceeding {min_trip_km:.0f} km from inferred home cluster. "
+            f"Try lowering --min-trip-km (or use --min-trip-km 0 to include all points)."
+        )
+
+    filtered = [pt for trip in kept_trips for pt in trip]
+    log(f"Kept {len(kept_trips)} trips > {min_trip_km:.0f} km from home ({len(filtered)} points).")
+    return filtered
+
 def load_points():
-    """Load and privacy-filter timeline points for the configured year."""
+    """Load, privacy-filter, and distance-filter timeline points."""
     input_path = INPUT_JSON
     if not os.path.isabs(input_path) and not os.path.exists(input_path):
         script_relative_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), input_path)
@@ -195,7 +255,8 @@ def load_points():
 
     if len(cleaned) < 2:
         raise RuntimeError(f"Only found {len(cleaned)} points for year '{YEAR_FILTER}'.")
-    return cleaned
+
+    return filter_trips_by_distance(cleaned, MIN_TRIP_KM)
 
 # =====================================================================
 #               CITY REVERSE GEOCODER (CITY-LEVEL ONLY)
@@ -283,11 +344,14 @@ def extract_city_stops(points):
 def fetch_basemap(lats, lngs, z):
     """Download, cache, and stitch a basemap covering the supplied route."""
     if MAP_STYLE == "satellite":
-        tile_url = "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/{z}/{y}/{x}.jpg"
-        cache_dir = f"tile_cache_sat_z{z}"
+        tile_url = (
+            "https://server.arcgisonline.com/ArcGIS/rest/services/"
+            "World_Imagery/MapServer/tile/{z}/{y}/{x}"
+        )
+        cache_dir = f"tile_cache_esri_z{z}"
         ext = "jpg"
-        bg = (10, 14, 20)
-        attribution = "Sentinel-2 cloudless 2020 by EOX IT Services GmbH (CC BY-NC-SA 4.0)"
+        bg = (12, 18, 28)
+        attribution = "Imagery: Esri, Maxar, Earthstar Geographics"
     else:
         tile_url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
         cache_dir = f"tile_cache_osm_z{z}"
@@ -314,7 +378,7 @@ def fetch_basemap(lats, lngs, z):
     log(f"Loading/downloading {total} {MAP_STYLE.upper()} tiles at zoom {z}...")
 
     canvas = Image.new("RGB", (cols * 256, rows * 256), bg)
-    headers = {"User-Agent": "PersonalTravelTimeline/1.0 (https://localhost)"}
+    headers = {"User-Agent": "TravelTimeline2026/1.2"}
     count = 0
 
     for ty in range(ty_min, ty_max + 1):
@@ -342,19 +406,56 @@ def fetch_basemap(lats, lngs, z):
     arr = np.array(canvas, dtype=np.float32)
     if MAP_STYLE == "satellite":
         if MAP_THEME == "dark":
-            # Cinematic dark grade with gentle contrast boost
-            arr = (arr - 128.0) * 1.12 + 128.0
-            arr = arr * 0.56
+            # Cinematic dark grade matching Esri World Imagery styling
+            arr = (arr - 128.0) * 1.10 + 128.0
+            arr = arr * 0.62
+            arr[:, :, 2] = np.clip(arr[:, :, 2] * 1.08, 0, 255)
         else:
-            arr = arr * 0.98
+            arr = np.clip(arr * 1.05 + 12, 0, 255)
     else:
         if MAP_THEME == "dark":
             arr = (255.0 - arr) * 0.74
-            arr = (arr - 128.0) * 1.08 + 128.0
+            # Stronger contrast boost so OSM state borders stay crisp after inversion
+            arr = (arr - 128.0) * 1.22 + 128.0
         else:
             arr = arr * 0.96
 
-    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)), tx_min * 256, ty_min * 256, attribution
+    basemap_img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
+
+    # Overlay Esri's transparent state/country boundary reference layer on satellite maps
+    if MAP_STYLE == "satellite" and ENABLE_BORDERS:
+        border_url = (
+            "https://server.arcgisonline.com/ArcGIS/rest/services/"
+            "Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
+        )
+        b_cache_dir = f"tile_cache_esri_borders_z{z}"
+        os.makedirs(b_cache_dir, exist_ok=True)
+        log(f"Overlaying {total} Esri state/country boundary tiles...")
+        base_rgba = basemap_img.convert("RGBA")
+        b_count = 0
+        for ty in range(ty_min, ty_max + 1):
+            for tx in range(tx_min, tx_max + 1):
+                b_count += 1
+                b_path = os.path.join(b_cache_dir, f"{z}_{tx}_{ty}.png")
+                b_tile = None
+                if os.path.exists(b_path):
+                    b_tile = Image.open(b_path).convert("RGBA")
+                else:
+                    try:
+                        r = requests.get(border_url.format(z=z, x=tx, y=ty), headers=headers, timeout=15)
+                        if r.status_code == 200:
+                            with open(b_path, "wb") as tf:
+                                tf.write(r.content)
+                            b_tile = Image.open(io.BytesIO(r.content)).convert("RGBA")
+                    except Exception:
+                        pass
+                if b_tile is not None:
+                    base_rgba.alpha_composite(b_tile, ((tx - tx_min) * 256, (ty - ty_min) * 256))
+                if b_count % 25 == 0 or b_count == total:
+                    log(f"  Border tiles ready: {b_count}/{total}")
+        basemap_img = base_rgba.convert("RGB")
+
+    return basemap_img, tx_min * 256, ty_min * 256, attribution
 
 # =====================================================================
 #                     3D SPINNING GLOBE INTRO
@@ -373,7 +474,7 @@ def render_globe_intro(
         log(f"'{texture_path}' not found locally. Attempting fallback download...")
         url = "https://upload.wikimedia.org/wikipedia/commons/thumb/8/83/Equirectangular_projection_SW.jpg/2048px-Equirectangular_projection_SW.jpg"
         try:
-            r = requests.get(url, headers={"User-Agent": "PersonalTravelTimeline/1.0 (https://localhost)"}, timeout=20)
+            r = requests.get(url, headers={"User-Agent": "TravelTimeline2026/1.2"}, timeout=20)
             if r.status_code == 200:
                 with open(texture_path, "wb") as f:
                     f.write(r.content)
@@ -523,6 +624,9 @@ def build_argument_parser():
     parser.add_argument("--year", default=YEAR_FILTER, help="Year to include, or \"all\" for every year")
     parser.add_argument("--style", "--map-style", dest="map_style", choices=("satellite", "osm"), default=MAP_STYLE)
     parser.add_argument("--theme", "--map-theme", dest="map_theme", choices=("dark", "light"), default=MAP_THEME)
+    parser.add_argument("--no-borders", action="store_true", help="Disable Esri state/country boundary overlay in satellite mode")
+    parser.add_argument("--state-glow-strength", type=float, default=STATE_GLOW_STRENGTH, help="Visited region glow strength (0.7 - 1.8)")
+    parser.add_argument("--min-trip-km", type=float, default=MIN_TRIP_KM, help="Minimum distance from home to count as a trip (0 = keep all)")
     parser.add_argument("--audio", default=AUDIO_PATH, help="Optional background music file (mp3/wav/m4a)")
     parser.add_argument("--output-mp4", help="MP4 output path")
     parser.add_argument("--output-zip", help="ZIP output path")
@@ -531,6 +635,7 @@ def build_argument_parser():
     parser.add_argument("--fps", type=int, default=FPS)
     parser.add_argument("--travel-sec", type=float, default=TRAVEL_SEC)
     parser.add_argument("--zoom-out-sec", type=float, default=ZOOM_OUT_SEC)
+    parser.add_argument("--summary-sec", type=float, default=SUMMARY_SEC, help="Duration of final destination summary card (min 3.0s if > 0, 0 = disable)")
     parser.add_argument("--globe-sec", type=float, default=GLOBE_INTRO_SEC)
     parser.add_argument("--no-globe", action="store_true")
     parser.add_argument("--tile-zoom", type=int, choices=range(1, 20), default=TILE_ZOOM)
@@ -539,16 +644,20 @@ def build_argument_parser():
 
 def configure_runtime(args):
     """Apply command-line options to the module-level run configuration."""
-    global INPUT_JSON, YEAR_FILTER, MAP_STYLE, MAP_THEME, AUDIO_PATH
+    global INPUT_JSON, YEAR_FILTER, MAP_STYLE, MAP_THEME, AUDIO_PATH, MIN_TRIP_KM
+    global ENABLE_BORDERS, STATE_GLOW_STRENGTH
     global ENABLE_GLOBE_INTRO, GLOBE_INTRO_SEC
     global OUTPUT_MP4, OUTPUT_ZIP, WIDTH, HEIGHT, FPS
-    global TRAVEL_SEC, ZOOM_OUT_SEC, GLOBE_FRAMES
-    global TRAVEL_FRAMES, ZOOM_OUT_FRAMES, TOTAL_FRAMES, TILE_ZOOM
+    global TRAVEL_SEC, ZOOM_OUT_SEC, SUMMARY_SEC, GLOBE_FRAMES
+    global TRAVEL_FRAMES, ZOOM_OUT_FRAMES, SUMMARY_FRAMES, TOTAL_FRAMES, TILE_ZOOM
 
     INPUT_JSON = args.input
     YEAR_FILTER = "" if args.year.lower() == "all" else args.year
     MAP_STYLE = args.map_style
     MAP_THEME = args.map_theme
+    ENABLE_BORDERS = not args.no_borders
+    STATE_GLOW_STRENGTH = args.state_glow_strength
+    MIN_TRIP_KM = args.min_trip_km
     AUDIO_PATH = args.audio
     ENABLE_GLOBE_INTRO = not args.no_globe
     GLOBE_INTRO_SEC = args.globe_sec
@@ -557,14 +666,20 @@ def configure_runtime(args):
     FPS = args.fps
     TRAVEL_SEC = args.travel_sec
     ZOOM_OUT_SEC = args.zoom_out_sec
+    SUMMARY_SEC = args.summary_sec
+    if 0 < SUMMARY_SEC < 3.0:
+        log(f"Raising --summary-sec from {SUMMARY_SEC}s to minimum 3.0s so the summary card stays readable.")
+        SUMMARY_SEC = 3.0
     TILE_ZOOM = args.tile_zoom
 
     if WIDTH <= 0 or HEIGHT <= 0 or FPS <= 0:
         raise ValueError("Width, height, and FPS must be greater than zero.")
     if WIDTH % 2 != 0 or HEIGHT % 2 != 0:
         raise ValueError("Width and height must be even for yuv420p video.")
-    if TRAVEL_SEC < 0 or ZOOM_OUT_SEC < 0 or GLOBE_INTRO_SEC < 0:
+    if TRAVEL_SEC < 0 or ZOOM_OUT_SEC < 0 or SUMMARY_SEC < 0 or GLOBE_INTRO_SEC < 0:
         raise ValueError("Animation durations must be zero or greater.")
+    if MIN_TRIP_KM < 0:
+        raise ValueError("--min-trip-km must be zero or greater.")
 
     year_name = YEAR_FILTER or "all"
     OUTPUT_MP4 = args.output_mp4 or f"travel_timeline_{year_name}_{MAP_STYLE}_{MAP_THEME}.mp4"
@@ -573,7 +688,8 @@ def configure_runtime(args):
     GLOBE_FRAMES = round(FPS * GLOBE_INTRO_SEC) if ENABLE_GLOBE_INTRO else 0
     TRAVEL_FRAMES = round(FPS * TRAVEL_SEC)
     ZOOM_OUT_FRAMES = round(FPS * ZOOM_OUT_SEC)
-    TOTAL_FRAMES = GLOBE_FRAMES + TRAVEL_FRAMES + ZOOM_OUT_FRAMES
+    SUMMARY_FRAMES = round(FPS * SUMMARY_SEC)
+    TOTAL_FRAMES = GLOBE_FRAMES + TRAVEL_FRAMES + ZOOM_OUT_FRAMES + SUMMARY_FRAMES
     if TOTAL_FRAMES <= 0:
         raise ValueError("Total video duration must be greater than zero.")
 
@@ -583,7 +699,7 @@ def main(argv=None):
     args = build_argument_parser().parse_args(argv)
     configure_runtime(args)
     year_label = YEAR_FILTER or "All-Time"
-    log(f"Starting Travel Timeline ({MAP_STYLE.upper()} | {MAP_THEME.upper()} | {year_label})...")
+    log(f"Starting Travel Timeline ({MAP_STYLE.upper()} | {MAP_THEME.upper()} | {year_label} | min-trip: {MIN_TRIP_KM:.0f} km)...")
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("FFmpeg not found in PATH. Install with: winget install Gyan.FFmpeg")
 
@@ -633,6 +749,9 @@ def main(argv=None):
     font_region = load_font(46, bold=True, serif=True)
     font_region_sm = load_font(36, bold=True, serif=True)
     font_sub = load_font(22, bold=False)
+    font_sum_title = load_font(44, bold=True, serif=True)
+    font_sum_row = load_font(26, bold=True)
+    font_sum_date = load_font(24, bold=False)
 
     vignette = make_vignette(WIDTH, HEIGHT)
 
@@ -645,11 +764,13 @@ def main(argv=None):
         outline_col = (0, 0, 0, 235)
         badge_fill = (10, 14, 22, 95)        # ~37% transparent smoked glass (try 65-120)
         badge_outline = (255, 255, 255, 55)  # Subtle translucent border
+        summary_fill = (10, 14, 22, 145)     # Slightly denser smoked glass for summary readability
         dot_outer = (255, 238, 130, min(int(55 * GLOW_INTENSITY), 200))
         dot_mid = (255, 245, 175, min(int(155 * GLOW_INTENSITY), 255))
         dot_core = (255, 255, 255, 255)
         pin_fill = (255, 255, 255, 255)
         pin_outline = (0, 0, 0, 220)
+        state_glow_rgb = (255, 209, 102)
     else:
         # Use dark text only on bright light-mode OpenStreetMap tiles
         text_main = (18, 24, 38, 255)
@@ -659,11 +780,13 @@ def main(argv=None):
         outline_col = (255, 255, 255, 235)
         badge_fill = (255, 255, 255, 115)    # ~45% transparent frosted white glass
         badge_outline = (20, 30, 48, 40)
+        summary_fill = (255, 255, 255, 165)
         dot_outer = (255, 120, 0, min(int(70 * GLOW_INTENSITY), 200))
         dot_mid = (255, 180, 0, min(int(190 * GLOW_INTENSITY), 255))
         dot_core = (255, 255, 255, 255)
         pin_fill = (20, 30, 48, 255)
         pin_outline = (255, 255, 255, 230)
+        state_glow_rgb = (255, 140, 0)
 
     a_outer = min(int(48 * GLOW_INTENSITY), 200)
     a_mid = min(int(115 * GLOW_INTENSITY), 255)
@@ -712,7 +835,7 @@ def main(argv=None):
         font_badge, text_main, badge_fill, badge_outline, year_label,
         fade_target_img=opening_map,
     )
-    total_frames = globe_frames + TRAVEL_FRAMES + ZOOM_OUT_FRAMES
+    total_frames = globe_frames + TRAVEL_FRAMES + ZOOM_OUT_FRAMES + SUMMARY_FRAMES
 
     cam_x, cam_y = init_cam_x, init_cam_y
     cam_scale = init_cam_scale
@@ -732,6 +855,7 @@ def main(argv=None):
     active_region = stops[0]["name"] if stops else year_label
     active_region_date = stops[0]["date"] if stops else dates[0]
     map_total_frames = TRAVEL_FRAMES + ZOOM_OUT_FRAMES
+    final_map_frame = None
 
     # 2. Main Map Animation + Zoom Out
     for frame_idx in range(map_total_frames):
@@ -792,14 +916,39 @@ def main(argv=None):
         frame = basemap.crop(crop_box).resize((WIDTH, HEIGHT), Image.Resampling.BILINEAR).convert("RGBA")
         frame = Image.alpha_composite(frame, vignette)
 
-        overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-
         def to_screen(mx, my):
             return (
                 (mx - cam_x) * cam_scale + WIDTH / 2,
                 (my - cam_y) * cam_scale + HEIGHT / 2,
             )
+
+        # Boosted ambient region/state glow + subtle glowing border ring
+        if ENABLE_STATE_GLOW:
+            glow_layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+            g_draw = ImageDraw.Draw(glow_layer)
+            for s in stops:
+                if s["idx"] <= visible_idx or zoom_done:
+                    gx, gy = to_screen(s["mx"], s["my"])
+                    if -STATE_GLOW_RADIUS_PX <= gx <= WIDTH + STATE_GLOW_RADIUS_PX and -STATE_GLOW_RADIUS_PX <= gy <= HEIGHT + STATE_GLOW_RADIUS_PX:
+                        fade_in = 1.0 if zoom_done else ease_out_cubic(min(max((visible_idx - s["idx"]) / 24.0, 0.0), 1.0))
+                        for r_mult, alpha_base in ((1.0, 38), (0.65, 56), (0.35, 78)):
+                            rr = STATE_GLOW_RADIUS_PX * r_mult
+                            a_val = min(int(alpha_base * fade_in * STATE_GLOW_STRENGTH), 200)
+                            g_draw.ellipse(
+                                (gx - rr, gy - rr, gx + rr, gy + rr),
+                                fill=(*state_glow_rgb, a_val)
+                            )
+                        # Crisp subtle border ring around the visited region glow
+                        ring_r = STATE_GLOW_RADIUS_PX * 0.72
+                        g_draw.ellipse(
+                            (gx - ring_r, gy - ring_r, gx + ring_r, gy + ring_r),
+                            outline=(*state_glow_rgb, min(int(120 * fade_in * STATE_GLOW_STRENGTH), 220)),
+                            width=2
+                        )
+            frame = Image.alpha_composite(frame, glow_layer)
+
+        overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
 
         for i in range(visible_idx):
             p1 = to_screen(*map_pts[i])
@@ -838,6 +987,10 @@ def main(argv=None):
         draw.ellipse((sx - 8, sy - 8, sx + 8, sy + 8), fill=dot_core)
 
         frame = Image.alpha_composite(frame, overlay)
+
+        # Save clean final zoomed-out map frame as backdrop for the summary scene
+        if frame_idx == map_total_frames - 1:
+            final_map_frame = frame.copy()
 
         # Separate transparent layer so glassmorphic pills alpha-blend over the map
         hud_bg = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
@@ -900,6 +1053,71 @@ def main(argv=None):
 
         if frame_idx % 90 == 0 or frame_idx == map_total_frames - 1:
             log(f"  Rendered frame {globe_frames + frame_idx + 1}/{total_frames}")
+
+    # 3. Final Summary Scene (Destinations + Dates over semi-transparent map backdrop)
+    if SUMMARY_FRAMES > 0 and final_map_frame is not None and stops:
+        log(f"Rendering {SUMMARY_FRAMES} summary card frames...")
+        max_rows_single = 14
+        use_two_cols = len(stops) > max_rows_single
+        row_h = 54 if not use_two_cols else 48
+        display_stops = stops[:28]  # Keep card cleanly legible inside 1920px height
+        rows_count = math.ceil(len(display_stops) / 2) if use_two_cols else len(display_stops)
+
+        card_w = 940 if use_two_cols else 780
+        card_h = 220 + rows_count * row_h
+        card_x0 = (WIDTH - card_w) // 2
+        card_y0 = (HEIGHT - card_h) // 2
+
+        fade_frames = min(18, SUMMARY_FRAMES)
+        for sf in range(SUMMARY_FRAMES):
+            a_scale = ease_out_cubic(min((sf + 1) / fade_frames, 1.0)) if sf < fade_frames else 1.0
+            card_layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+            cd = ImageDraw.Draw(card_layer)
+
+            fill_col = (*summary_fill[:3], int(summary_fill[3] * a_scale))
+            out_col = (*badge_outline[:3], int(badge_outline[3] * a_scale))
+            cd.rounded_rectangle(
+                (card_x0, card_y0, card_x0 + card_w, card_y0 + card_h),
+                radius=34, fill=fill_col, outline=out_col, width=2
+            )
+
+            t_main_a = (*text_main[:3], int(255 * a_scale))
+            t_sub_a = (*text_sub[:3], int(255 * a_scale))
+            t_range_a = (*text_range[:3], int(240 * a_scale))
+
+            cd.text(
+                (WIDTH / 2, card_y0 + 62),
+                f"{year_label} Destinations",
+                font=font_sum_title, fill=t_main_a, anchor="mm"
+            )
+            cd.text(
+                (WIDTH / 2, card_y0 + 112),
+                f"{fmt_date(dates[0])}  –  {fmt_date(dates[-1])}   •   {total_km:,.0f} km",
+                font=font_sum_date, fill=t_sub_a, anchor="mm"
+            )
+            div_y = card_y0 + 148
+            cd.line((card_x0 + 48, div_y, card_x0 + card_w - 48, div_y), fill=out_col, width=2)
+
+            for idx_s, s in enumerate(display_stops):
+                if use_two_cols:
+                    col = idx_s // rows_count
+                    row = idx_s % rows_count
+                    col_x = card_x0 + 48 + col * (card_w // 2 - 16)
+                    date_x = col_x + (card_w // 2 - 96)
+                else:
+                    col_x = card_x0 + 56
+                    date_x = card_x0 + card_w - 56
+                    row = idx_s
+
+                ry = card_y0 + 188 + row * row_h
+                cd.text((col_x, ry), s["name"], font=font_sum_row, fill=t_main_a, anchor="lm")
+                cd.text((date_x, ry), fmt_date(s["date"]), font=font_sum_date, fill=t_range_a, anchor="rm")
+
+            composed = Image.alpha_composite(final_map_frame, card_layer)
+            out_rgb = composed.convert("RGB")
+            if MAP_THEME == "dark" and ENABLE_FILM_GRAIN:
+                out_rgb = apply_film_grain(out_rgb)
+            proc.stdin.write(out_rgb.tobytes())
 
     proc.stdin.close()
     ffmpeg_exit_code = proc.wait()
