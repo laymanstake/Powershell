@@ -6,18 +6,19 @@ organic bottom frosted pill showing active city & date, and a final frosted
 destination summary card listing ALL stops & dates).
 
 Theme choices (--theme):
-    dark   : Deep obsidian-navy editorial canvas (default)
-    paper  : Warm cream/sand paper look
-    white  : Crisp studio white
-    slate  : Cool modern blue-grey
-    neon   : Light ice-cyan / neon tint
+    dark     : Deep obsidian-navy editorial canvas (default)
+    paper    : Warm cream/sand paper look
+    white    : Crisp studio white
+    slate    : Cool modern blue-grey
+    neon     : Light ice-cyan / neon tint
+    metallic : Brushed gunmetal-titanium with silver/steel accents
 
 Dependencies:
     python -m pip install pillow numpy requests
     FFmpeg must be available in PATH (winget install Gyan.FFmpeg)
 
 Usage:
-    python C:\temp\make_travel_year_globe.py --input Timelinebackup.json --year 2026 --style sat --theme paper
+    python C:\temp\make_travel_year_globe.py --input Timelinebackup.json --year 2026 --style sat --theme metallic
     python C:\temp\make_travel_year_globe.py --input Timelinebackup.json --year 2026 --style sat --theme dark --tile-zoom 7 --audio trip.mp3
 """
 
@@ -42,7 +43,7 @@ from PIL import Image, ImageDraw, ImageFont
 INPUT_JSON = "Timelinebackup.json"
 YEAR_FILTER = "2026"
 GLOBE_STYLE = "sat"           # "sat" (high-res Esri tiles) or "minimal" (clean slate/ocean)
-THEME = "dark"                # "dark", "paper", "white", "slate", or "neon"
+THEME = "dark"                # "dark", "paper", "white", "slate", "neon", or "metallic"
 TILE_ZOOM = 7                 # 7 = fast & sharp regional zoom, 8 = ultra-detailed
 MIN_TRIP_KM = 80.0            # Minimum distance from inferred home to count as a trip
 HOME_LEAVE_KM = 15.0          # Distance from home that starts/ends a trip
@@ -63,9 +64,9 @@ ESRI_TILE_URL = (
     "https://server.arcgisonline.com/ArcGIS/rest/services/"
     "World_Imagery/MapServer/tile/{z}/{y}/{x}"
 )
-USER_AGENT = "TravelYearGlobe/2.4"
+USER_AGENT = "TravelYearGlobe/2.5"
 
-# 5 selectable editorial themes
+# 6 selectable editorial themes
 THEMES = {
     "dark": {
         "is_dark": True,
@@ -141,6 +142,21 @@ THEMES = {
         "pill_fill": (240, 253, 255, 195),
         "pill_outline": (14, 116, 144, 65),
         "summary_fill": (234, 252, 255, 225),
+    },
+    "metallic": {
+        "is_dark": True,
+        "bg": (28, 32, 38),
+        "card": (44, 50, 58),
+        "border": (122, 134, 148),
+        "text_main": (238, 242, 246),
+        "text_muted": (166, 178, 192),
+        "divider": (96, 108, 122),
+        "glow": (214, 224, 236),
+        "glow_strength": 0.26,
+        "stamp_dist": (238, 242, 246),
+        "pill_fill": (52, 58, 68, 195),
+        "pill_outline": (210, 220, 232, 95),
+        "summary_fill": (36, 41, 48, 222),
     },
 }
 
@@ -549,7 +565,7 @@ def main():
         "--theme",
         choices=tuple(THEMES.keys()),
         default=THEME,
-        help="Color theme: dark, paper, white, slate, or neon",
+        help="Color theme: dark, paper, white, slate, neon, or metallic",
     )
     parser.add_argument("--tile-zoom", type=int, choices=range(5, 11), default=TILE_ZOOM)
     parser.add_argument("--min-trip-km", type=float, default=MIN_TRIP_KM)
@@ -898,7 +914,6 @@ def main():
 
         rows_count = math.ceil(total_stops / num_cols)
         card_h = min(HEIGHT - 160, 220 + rows_count * row_h)
-        # Shrink row height slightly if there are many stops so none get clipped
         available_h = card_h - 210
         row_h = min(row_h, max(28, available_h // max(1, rows_count)))
         card_x0 = (WIDTH - card_w) // 2
